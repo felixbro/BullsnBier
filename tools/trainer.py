@@ -1,22 +1,26 @@
-"""Bulls'n'Bier · Trainer – drei Knöpfe: Herunterladen · Trainieren · Veröffentlichen.
+"""Bulls'n'Bier · Trainer – drei Knöpfe: Importieren · Trainieren · Modell exportieren.
+
+Lokal per USB-Stick: Darts-Rechner schreibt BnB-Training_<Board>_<zeit>.zip → hier importieren →
+trainieren → BnB-Modell_<zeit>.zip auf den Stick → am Darts-Rechner „Vom Stick installieren“.
+Nextcloud geht weiterhin, ist aber optional (unterer Bereich).
 
 Start: Doppelklick auf BnB-Trainer.bat (Windows) bzw.  .venv/bin/python tools/trainer.py
 Einstellungen landen in tools/trainer.json (nicht im Git).
 """
-import csv, glob, json, os, queue, shutil, subprocess, sys, tempfile, threading, time, zipfile
+import csv, glob, json, os, queue, re, shutil, subprocess, sys, tempfile, threading, time, zipfile
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 os.chdir(ROOT)
-from app.sync import Remote  # noqa: E402
+from app.sync import Remote, drives  # noqa: E402
 
 CFG = os.path.join(ROOT, "tools", "trainer.json")
 REAL = os.path.join(ROOT, "tipdata_real")
 HIST = os.path.join(ROOT, "tipdata", "history")
 MODEL = os.path.join(ROOT, "data", "models", "tips.onnx")
-DEF = {"url": "", "user": "", "pass": "", "render": r"C:\BnB_Render", "epochs": 30}
+DEF = {"render": r"C:\BnB_Render", "epochs": 30, "export": "", "url": "", "user": "", "pass": ""}
 
 
 def load_cfg():
@@ -47,38 +51,55 @@ class App:
     def __init__(self, root):
         self.root, self.cfg, self.q, self.busy, self.proc = root, load_cfg(), queue.Queue(), False, None
         root.title("Bulls'n'Bier · Trainer")
-        root.geometry("860x620")
+        root.geometry("880x720")
         f = ttk.Frame(root, padding=14); f.pack(fill="both", expand=True)
         self.v = {k: tk.StringVar(value=str(self.cfg[k])) for k in DEF}
-        rows = [("Cloud-Ordner (WebDAV-URL)", "url"), ("Benutzer", "user"), ("App-Passwort", "pass"),
-                ("Render-Ordner", "render"), ("Epochen", "epochs")]
+        rows = [("Render-Ordner", "render"), ("Epochen", "epochs"), ("Modell exportieren nach", "export")]
         for i, (lbl, k) in enumerate(rows):
             ttk.Label(f, text=lbl).grid(row=i, column=0, sticky="w", pady=2)
-            e = ttk.Entry(f, textvariable=self.v[k], width=80, show="•" if k == "pass" else "")
-            e.grid(row=i, column=1, sticky="we", pady=2)
-            if k == "render":
-                ttk.Button(f, text="…", width=3, command=self.pick).grid(row=i, column=2)
+            ttk.Entry(f, textvariable=self.v[k], width=80).grid(row=i, column=1, sticky="we", pady=2)
+            if k in ("render", "export"):
+                ttk.Button(f, text="…", width=3, command=lambda k=k: self.pick(k)).grid(row=i, column=2)
         f.columnconfigure(1, weight=1)
         b = ttk.Frame(f); b.grid(row=len(rows), column=0, columnspan=3, pady=12, sticky="we")
-        self.btns = [ttk.Button(b, text="1 · Herunterladen", command=lambda: self.go(self.download)),
+        self.btns = [ttk.Button(b, text="1 · Importieren", command=self.importer),
                      ttk.Button(b, text="2 · Trainieren", command=lambda: self.go(self.train)),
-                     ttk.Button(b, text="3 · Veröffentlichen", command=lambda: self.go(self.publish))]
+                     ttk.Button(b, text="3 · Modell exportieren", command=lambda: self.go(self.export))]
         for x in self.btns:
             x.pack(side="left", expand=True, fill="x", padx=4, ipady=8)
         self.stopb = ttk.Button(b, text="Abbrechen", command=self.cancel)
         self.stopb.pack(side="left", padx=4, ipady=8); self.stopb.state(["disabled"])
         root.protocol("WM_DELETE_WINDOW", self.close)
         self.info = ttk.Label(f, text=""); self.info.grid(row=len(rows) + 1, column=0, columnspan=3, sticky="w")
-        self.log = tk.Text(f, height=20, bg="#202020", fg="#DDF96A", font=("Consolas", 9))
+        self.log = tk.Text(f, height=18, bg="#202020", fg="#DDF96A", font=("Consolas", 9))
         self.log.grid(row=len(rows) + 2, column=0, columnspan=3, sticky="nsew")
         f.rowconfigure(len(rows) + 2, weight=1)
+        nc = ttk.LabelFrame(f, text="Nextcloud (optional)", padding=8)
+        nc.grid(row=len(rows) + 3, column=0, columnspan=3, sticky="we", pady=(10, 0))
+        for i, (lbl, k) in enumerate([("WebDAV-URL", "url"), ("Benutzer", "user"), ("App-Passwort", "pass")]):
+            ttk.Label(nc, text=lbl).grid(row=i, column=0, sticky="w", pady=1)
+            ttk.Entry(nc, textvariable=self.v[k], width=70, show="•" if k == "pass" else "").grid(row=i, column=1, sticky="we", pady=1)
+        nc.columnconfigure(1, weight=1)
+        cb = ttk.Frame(nc); cb.grid(row=3, column=0, columnspan=2, sticky="we", pady=(6, 0))
+        self.btns += [ttk.Button(cb, text="Aus der Cloud holen", command=lambda: self.go(self.download)),
+                      ttk.Button(cb, text="In die Cloud veröffentlichen", command=lambda: self.go(self.publish))]
+        for x in self.btns[3:]:
+            x.pack(side="left", expand=True, fill="x", padx=4)
         self.refresh(); root.after(200, self.pump)
 
     # ── Helfer ──
-    def pick(self):
-        d = filedialog.askdirectory(initialdir=self.v["render"].get() or ROOT)
+    def pick(self, k):
+        d = filedialog.askdirectory(initialdir=self.v[k].get() or self.stick() or ROOT)
         if d:
-            self.v["render"].set(d)
+            self.v[k].set(os.path.normpath(d))
+
+    @staticmethod
+    def stick():
+        try:
+            ds = drives()
+            return ds[0]["path"] if ds else ""
+        except Exception:
+            return ""
 
     def save(self):
         self.cfg = {k: (int(v.get() or 30) if k == "epochs" else v.get().strip()) for k, v in self.v.items()}
@@ -143,7 +164,72 @@ class App:
             self.cancel()
         self.root.destroy()
 
-    # ── 1 · Herunterladen ──
+    # ── 1 · Importieren (ZIP vom Darts-Rechner) ──
+    def importer(self):
+        if self.busy:
+            return
+        files = filedialog.askopenfilenames(title="Trainingsdaten vom Darts-Rechner (ZIP)", initialdir=self.stick() or ROOT,
+                                            filetypes=[("ZIP", "*.zip"), ("Alle Dateien", "*.*")])
+        if files:
+            self.go(lambda: [self.import_zip(p) for p in files])
+
+    def import_zip(self, path):
+        """Würfe aus einem ZIP nach tipdata_real/<Board>/<wurf>/ – egal ob neues Export-ZIP, alte USB-Kopie (data/train/…)
+        oder altes Cloud-Paket. Gleiche Würfe werden einfach überschrieben."""
+        name = os.path.basename(path)
+        with zipfile.ZipFile(path) as z:
+            names = z.namelist()
+            setup = None
+            if "bnb-export.json" in names:
+                try:
+                    setup = json.loads(z.read("bnb-export.json")).get("setup")
+                except Exception:
+                    pass
+            if not setup and "__" in name:
+                setup = name.split("__")[0]
+            if not setup:
+                m = re.match(r"BnB-Training_(.+)_\d{8}-\d{6}", name)
+                setup = m.group(1) if m else None
+            if not setup:   # alte USB-Kopie ohne Board-Namen → vorhandenen Ordner nehmen, wenn es genau einen gibt
+                have = [d for d in os.listdir(REAL) if os.path.isdir(os.path.join(REAL, d))] if os.path.isdir(REAL) else []
+                setup = have[0] if len(have) == 1 else "Board"
+            setup = re.sub(r"[^A-Za-z0-9_-]+", "_", setup).strip("_") or "Board"
+            sids = {n.rsplit("/", 2)[-2] for n in names if n.endswith("/meta.json") and "/" in n}
+            dest = os.path.join(REAL, setup)
+            new = sum(not os.path.isdir(os.path.join(dest, s)) for s in sids)
+            for n in names:
+                parts = n.split("/")
+                if len(parts) < 2 or parts[-2] not in sids or not parts[-1] or parts[-1].startswith("_"):
+                    continue
+                if not re.fullmatch(r"[0-9-]+", parts[-2]) or not re.fullmatch(r"[A-Za-z0-9_.-]+", parts[-1]):
+                    continue   # nur Wurf-Ordner mit Bildern/meta.json, nichts anderes entpacken
+                os.makedirs(os.path.join(dest, parts[-2]), exist_ok=True)
+                with z.open(n) as src, open(os.path.join(dest, parts[-2], parts[-1]), "wb") as dst:
+                    shutil.copyfileobj(src, dst)
+        ok = sum((json.load(open(os.path.join(dest, s, "meta.json"), encoding="utf-8")).get("status") == "ok")
+                 for s in sids if os.path.exists(os.path.join(dest, s, "meta.json")))
+        self.say(f"{name}: {len(sids)} Würfe ({new} neu, {ok} markiert) → tipdata_real\\{setup}")
+
+    # ── 3 · Modell exportieren (für den USB-Stick) ──
+    def export(self):
+        if not os.path.exists(MODEL):
+            raise RuntimeError("data/models/tips.onnx fehlt – erst trainieren")
+        dest = self.cfg["export"] or self.stick()
+        if not dest:
+            raise RuntimeError("Zielordner fehlt – „Modell exportieren nach“ ausfüllen oder USB-Stick einstecken")
+        os.makedirs(dest, exist_ok=True)
+        d = run_dir()
+        info = {"version": time.strftime("%Y-%m-%d %H:%M:%S"), "map": best_map(d) if d else None,
+                "real": sum("meta.json" in f for _, _, f in os.walk(REAL)) if os.path.isdir(REAL) else 0}
+        out = os.path.join(dest, f"BnB-Modell_{time.strftime('%Y%m%d-%H%M%S')}.zip")
+        with zipfile.ZipFile(out + ".part", "w", zipfile.ZIP_DEFLATED) as z:
+            z.write(MODEL, "tips.onnx")
+            z.writestr("latest.json", json.dumps(info))
+        os.replace(out + ".part", out)
+        self.say(f"Exportiert: {out} ({os.path.getsize(out) / 1e6:.1f} MB · Genauigkeit {info['map']} · {info['real']} echte Würfe)")
+        self.say("Am Darts-Rechner: Stick einstecken → Kameras › Trainingsdaten › „Vom Stick installieren“.")
+
+    # ── Nextcloud: Herunterladen ──
     def download(self):
         r = self.remote()
         done_f = os.path.join(REAL, "_downloaded.json")
@@ -208,7 +294,7 @@ class App:
             raise RuntimeError("Training abgebrochen – siehe Log")
         self.say(f"Training fertig · Genauigkeit {best_map(run_dir())}")
 
-    # ── 3 · Veröffentlichen ──
+    # ── Nextcloud: Veröffentlichen ──
     def publish(self):
         if not os.path.exists(MODEL):
             raise RuntimeError("data/models/tips.onnx fehlt – erst trainieren")

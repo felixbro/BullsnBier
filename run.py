@@ -21,6 +21,9 @@ p.add_argument("--list-cameras", action="store_true", help="Angeschlossene Kamer
 p.add_argument("--probe-res", action="store_true", help="Höchste flüssige Auflösung aller Kameras neu ermitteln und speichern")
 p.add_argument("--test-cameras", action="store_true", help="Alle Kameras aus config.env gleichzeitig testen (Bilder/s)")
 p.add_argument("--get-voice", nargs="*", metavar="STIMME", help="Piper-Stimme(n) laden, Standard: de_DE-thorsten-high en_GB-alan-medium")
+p.add_argument("--export-train", nargs="?", const="", metavar="ZIEL", help="Fertig markierte Würfe als ZIP exportieren (Standard: USB-Stick)")
+p.add_argument("--all", action="store_true", help="mit --export-train: alle markierten Würfe, nicht nur neue")
+p.add_argument("--install-model", metavar="DATEI", help="Modell installieren: ZIP aus dem Trainer oder tips.onnx")
 p.add_argument("--data", default=None, help="Datenordner (Standard ./data)")
 p.add_argument("--open", action="store_true", help="Browser nach dem Start öffnen")
 a = p.parse_args()
@@ -43,6 +46,24 @@ if a.get_voice is not None:
             print("  ok")
         except Exception as ex:
             print(f"  Fehler: {ex}")
+    raise SystemExit(0)
+
+if a.export_train is not None:
+    from app import sync
+    try:
+        r = sync.export_to(a.export_train or None, a.all)
+    except Exception as ex:
+        raise SystemExit(f"Fehler: {ex}")
+    print(f"{r['sent']} Würfe → {r['path']} ({r['mb']} MB)" if r["sent"] else "Keine neuen fertig markierten Würfe (alle: --all).")
+    raise SystemExit(0)
+
+if a.install_model:
+    from app import sync
+    try:
+        info = sync.install_model_file(os.path.abspath(a.install_model))
+    except Exception as ex:
+        raise SystemExit(f"Fehler: {ex}")
+    print(f"Modell installiert: {info.get('version')}\nLäuft Bulls'n'Bier schon, neu starten:  sudo systemctl restart dartcam")
     raise SystemExit(0)
 
 if a.probe_res:

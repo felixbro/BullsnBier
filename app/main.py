@@ -1,8 +1,9 @@
 import asyncio
 import time, json, math, os, random
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException, Request
 from fastapi.responses import Response, StreamingResponse, FileResponse
+from starlette.background import BackgroundTask
 from fastapi.staticfiles import StaticFiles
 
 from . import config, board, db, settings, tts, avatars, train, sync
@@ -486,6 +487,66 @@ async def api_sync_upload():
         return await asyncio.to_thread(sync.upload_training)
     except Exception as e:
         raise HTTPException(502, f"Hochladen fehlgeschlagen: {e}")
+
+
+@app.get("/api/local/export.zip")
+async def api_local_export_zip(all: int = 0):
+    """Trainingsdaten als ZIP herunterladen (Browser) – als weitergegeben gemerkt, sobald die Datei gesendet ist."""
+    try:
+        path, name, sids = await asyncio.to_thread(sync.export_zip, bool(all))
+    except RuntimeError as e:
+        raise HTTPException(400, str(e))
+
+    def done():
+        sync._mark_sent(sids)
+        os.remove(path)
+    return FileResponse(path, media_type="application/zip", filename=name, background=BackgroundTask(done))
+
+
+@app.post("/api/local/export")
+async def api_local_export(body: dict = None):
+    """Trainingsdaten als ZIP auf den USB-Stick (oder EXPORT_DIR). body: {path?, all?}"""
+    b = body or {}
+    dest = b.get("path")
+    if dest and dest not in [d["path"] for d in sync.drives()]:
+        raise HTTPException(400, "Unbekanntes Ziel")
+    try:
+        return await asyncio.to_thread(sync.export_to, dest, bool(b.get("all")))
+    except Exception as e:
+        raise HTTPException(400, str(e))
+
+
+@app.post("/api/local/model")
+async def api_local_model(request: Request, name: str = ""):
+    """Modell installieren: JSON {path} (Fund auf dem USB-Stick) oder die Datei selbst als Body (ZIP aus dem Trainer / .onnx)."""
+    tmp = None
+    try:
+        if request.headers.get("content-type", "").startswith("application/json"):
+            path = (await request.json()).get("path")
+            if path not in [m["path"] for m in await asyncio.to_thread(sync.find_models)]:
+                raise HTTPException(400, "Datei nicht gefunden")
+            src = path
+        else:
+            import tempfile
+            fd, tmp = tempfile.mkstemp(suffix=".upload")
+            size = 0
+            with os.fdopen(fd, "wb") as f:
+                async for chunk in request.stream():
+                    size += len(chunk)
+                    if size > 300e6:
+                        raise HTTPException(413, "Datei zu groß")
+                    f.write(chunk)
+            if not size:
+                raise HTTPException(400, "Leere Datei")
+            src = tmp
+        return await asyncio.to_thread(sync.install_model_file, src, name or None)
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(400, str(e))
+    finally:
+        if tmp and os.path.exists(tmp):
+            os.remove(tmp)
 
 
 @app.post("/api/sync/model")

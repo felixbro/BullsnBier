@@ -184,31 +184,68 @@ function loadTrain(after) {
   });
 }
 
-/* Abgleich mit dem Trainings-Rechner (Nextcloud) */
-function loadSync() {
-  var box = $('#trSync'); if (!box) return;
+/* Trainingsdaten weitergeben + Modell – lokal per USB-Stick/Datei, Nextcloud nur wenn eingerichtet */
+var SYNCT = null, SYNCSIG = '', SYNCALL = false, SYNCBUSY = false;
+function loadSync(force) {
+  var box = $('#trSync'); clearTimeout(SYNCT); if (!box) return;
   api('/api/sync').then(function (st) {
-    if (!st.configured) {
-      box.innerHTML = '<h2 class="h">Abgleich</h2><p class="calhelp">Noch nicht eingerichtet: <code>SYNC_URL</code>, <code>SYNC_USER</code>, <code>SYNC_PASS</code> in <code>config.env</code> eintragen.</p>';
-      return;
-    }
-    var lm = (st.model && st.model.version) || 'keins', rm = st.remote_model && st.remote_model.version;
-    var newer = rm && rm !== lm;
-    box.innerHTML = '<h2 class="h">Abgleich · ' + esc(st.setup) + '</h2>' +
-      (st.error ? '<p class="calhelp" style="color:var(--coral)">' + esc(st.error) + '</p>' : '') +
-      '<p class="calhelp"><b>' + st.ready + '</b> Würfe bereit · ' + st.todo + ' noch markieren · ' + st.uploaded + ' schon hochgeladen' +
-        (st.mode ? ' · über ' + esc(st.mode) : '') + (st.auto_upload ? ' · <b>automatisch</b>' : '') + '</p>' +
-      '<div class="acts"><button class="btn-cta" id="syUp" type="button"' + (st.ready ? '' : ' disabled') + '>Hochladen</button></div>' +
-      '<p class="calhelp">Modell hier: <b>' + esc(lm) + '</b>' + (rm ? ' · in der Cloud: <b>' + esc(rm) + '</b>' + (st.remote_model.map ? ' (Genauigkeit ' + st.remote_model.map + ')' : '') : '') + '</p>' +
-      '<div class="acts"><button class="btn-glass" id="syModel" type="button"' + (newer ? '' : ' disabled') + '>' + (newer ? 'Neues Modell installieren' : 'Modell aktuell') + '</button>' +
-      '<button class="btn-glass" id="syBack" type="button"' + (st.can_rollback ? '' : ' disabled') + '>Altes Modell</button></div>';
-    var run = function (btn, url, body, ok) {
-      var pr = api(url, 'POST', body || {}); if (typeof btnLoading === 'function') btnLoading(btn, pr);
-      pr.then(function (r) { toast(ok(r), '', 'ok'); loadSync(); }, function (e) { toast('Fehlgeschlagen', e && e.detail, 'warn'); });
+    var d = st.drives || [], dm = st.drive_models || [], stick = d[0];
+    var sig = JSON.stringify([st.ready, st.todo, st.uploaded, st.model, d, dm.map(function (m) { return m.path; }), st.can_rollback]);
+    SYNCT = setTimeout(loadSync, 5000);   // Stick ein-/ausgesteckt? alle 5 s nachsehen
+    if (!force && box.childElementCount && (sig === SYNCSIG || SYNCBUSY)) return;   // Kasten neu gezeichnet → immer füllen
+    SYNCSIG = sig;
+    var lm = (st.model && st.model.version) || 'keins', rm = st.remote_model && st.remote_model.version, newer = rm && rm !== lm;
+    var can = st.ready || SYNCALL;
+    box.innerHTML = '<h2 class="h">Weitergeben · ' + esc(st.setup) + '</h2>' +
+      '<p class="calhelp"><b>' + st.ready + '</b> Würfe bereit · ' + st.todo + ' noch markieren · ' + st.uploaded + ' schon weitergegeben</p>' +
+      '<p class="calhelp">' + (stick ? 'USB-Stick: <b>' + esc(stick.name) + '</b>' : 'Kein USB-Stick erkannt – oder als ZIP herunterladen') + '</p>' +
+      '<div class="acts"><button class="btn-cta" id="syUsb" type="button"' + (can && stick ? '' : ' disabled') + '>Auf USB-Stick</button>' +
+      '<button class="btn-glass" id="syZip" type="button"' + (can ? '' : ' disabled') + '>Als ZIP herunterladen</button></div>' +
+      '<label class="trcollect"><input type="checkbox" id="syAll"' + (SYNCALL ? ' checked' : '') + '> alle markierten Würfe, nicht nur neue</label>' +
+      '<h2 class="h">Modell</h2>' +
+      '<p class="calhelp">Aktiv: <b>' + esc(lm) + '</b></p>' +
+      (dm.length ? '<p class="calhelp">Auf dem Stick: <b>' + esc(dm[0].name) + '</b></p>' +
+        '<div class="acts"><button class="btn-cta" id="syStick" type="button">Vom Stick installieren</button></div>' : '') +
+      '<div class="acts"><button class="btn-glass" id="syFile" type="button">Modell-Datei wählen …</button>' +
+      '<button class="btn-glass" id="syBack" type="button"' + (st.can_rollback ? '' : ' disabled') + '>Altes Modell</button></div>' +
+      '<input type="file" id="syFileIn" accept=".zip,.onnx" hidden>' +
+      (st.configured ? '<h2 class="h">Nextcloud</h2>' +
+        (st.error ? '<p class="calhelp" style="color:var(--coral)">' + esc(st.error) + '</p>' : '') +
+        '<p class="calhelp">' + (st.mode ? 'über ' + esc(st.mode) : '') + (st.auto_upload ? ' · <b>automatisch</b>' : '') +
+          (rm ? ' · in der Cloud: <b>' + esc(rm) + '</b>' : '') + '</p>' +
+        '<div class="acts"><button class="btn-glass" id="syUp" type="button"' + (st.ready ? '' : ' disabled') + '>Hochladen</button>' +
+        '<button class="btn-glass" id="syModel" type="button"' + (newer ? '' : ' disabled') + '>' + (newer ? 'Cloud-Modell installieren' : 'Cloud-Modell aktuell') + '</button></div>' : '');
+    var run = function (btn, pr, ok) {
+      SYNCBUSY = true; if (typeof btnLoading === 'function') btnLoading(btn, pr);
+      pr.then(function (r) { SYNCBUSY = false; toast(ok(r), '', 'ok'); loadSync(true); },
+              function (e) { SYNCBUSY = false; toast('Fehlgeschlagen', e && e.detail, 'warn'); loadSync(true); });
     };
-    $('#syUp').onclick = function () { run(this, '/api/sync/upload', null, function (r) { return r.sent + ' Würfe hochgeladen (' + r.mb + ' MB' + (r.parts > 1 ? ', ' + r.parts + ' Pakete' : '') + ')'; }); };
-    $('#syModel').onclick = function () { run(this, '/api/sync/model', null, function (r) { return 'Modell ' + r.version + ' installiert'; }); };
-    $('#syBack').onclick = function () { run(this, '/api/sync/model', {rollback: true}, function (r) { return 'Zurück auf Modell ' + (r.version || 'vorher'); }); };
+    var verA = function (r) { return 'Modell ' + (r.version || '') + ' installiert'; };
+    $('#syAll').onchange = function (e) { SYNCALL = e.target.checked; loadSync(true); };
+    $('#syUsb').onclick = function () {
+      run(this, api('/api/local/export', 'POST', {path: stick && stick.path, all: SYNCALL}), function (r) {
+        return r.sent ? r.sent + ' Würfe auf den Stick geschrieben (' + r.mb + ' MB)' : 'Nichts Neues';
+      });
+    };
+    $('#syZip').onclick = function () {
+      location.href = '/api/local/export.zip' + (SYNCALL ? '?all=1' : '');
+      setTimeout(function () { loadSync(true); }, 4000);
+    };
+    if ($('#syStick')) $('#syStick').onclick = function () {
+      run(this, api('/api/local/model', 'POST', {path: dm[0].path}), verA);
+    };
+    $('#syFile').onclick = function () { $('#syFileIn').click(); };
+    $('#syFileIn').onchange = function (e) {
+      var f = e.target.files[0]; if (!f) return;
+      var pr = fetch('/api/local/model?name=' + encodeURIComponent(f.name), {method: 'POST', headers: {'Content-Type': 'application/octet-stream'}, body: f})
+        .then(function (r) { return r.ok ? r.json() : r.json().then(function (x) { return Promise.reject(x); }); });
+      run($('#syFile'), pr, verA);
+    };
+    $('#syBack').onclick = function () { run(this, api('/api/sync/model', 'POST', {rollback: true}), function (r) { return 'Zurück auf Modell ' + (r.version || 'vorher'); }); };
+    if ($('#syUp')) $('#syUp').onclick = function () {
+      run(this, api('/api/sync/upload', 'POST', {}), function (r) { return r.sent + ' Würfe hochgeladen (' + r.mb + ' MB' + (r.parts > 1 ? ', ' + r.parts + ' Pakete' : '') + ')'; });
+    };
+    if ($('#syModel')) $('#syModel').onclick = function () { run(this, api('/api/sync/model', 'POST', {}), verA); };
   });
 }
 

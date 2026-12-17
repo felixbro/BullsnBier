@@ -1,6 +1,13 @@
-"""Abgleich Darts-Rechner ↔ Trainings-Rechner über Nextcloud (WebDAV) oder einen geteilten Ordner.
+"""Abgleich Darts-Rechner ↔ Trainings-Rechner.
 
-config.env:
+Standard (lokal, ohne Cloud):
+  Darts-Rechner → Kameras › Trainingsdaten › „Auf USB-Stick“ oder „Als ZIP herunterladen“
+                  → BnB-Training_<Board>_<zeit>.zip  (Ordner <Board>/<sid>/cam*.jpg + meta.json)
+  Trainer       → „1 · Importieren“ (ZIP wählen) … „3 · Modell exportieren“ → BnB-Modell_<zeit>.zip
+  Darts-Rechner → „Modell vom Stick“ oder „Modell-Datei wählen …“ (ZIP aus dem Trainer oder tips.onnx)
+  EXPORT_DIR=/pfad          fester Zielordner statt USB-Stick (optional)
+
+Optional über Nextcloud (WebDAV) oder einen geteilten Ordner – config.env:
   SYNC_URL=https://cloud.example.de/remote.php/dav/files/<user>/BullsnBier-Sync   (oder Ordnerpfad)
   SYNC_USER=<user>          SYNC_PASS=<Nextcloud-App-Passwort>
   SETUP_NAME=Buschi         (Name dieses Boards, Unterordner für die Trainingsdaten)
@@ -17,7 +24,7 @@ Ablage:
   train/<SETUP_NAME>/batch_<zeit>.zip   ← Darts-Rechner lädt hoch
   models/tips.onnx + models/latest.json ← Trainings-Rechner veröffentlicht
 """
-import base64, io, json, os, shutil, socket, tempfile, threading, time, urllib.parse, urllib.request, zipfile
+import base64, getpass, io, json, os, re, shutil, socket, sys, tempfile, threading, time, urllib.parse, urllib.request, zipfile
 import xml.etree.ElementTree as ET
 
 from .config import DATA
@@ -209,6 +216,181 @@ def pending():
     return ready, todo
 
 
+def _mark_sent(sids):
+    os.makedirs(TRAIN_DIR, exist_ok=True)
+    json.dump(sorted(_uploaded() | set(sids)), open(UPLOADED, "w"))
+
+
+# ───────────── Lokal: USB-Stick / Download / Modell aus Datei ─────────────
+
+EXPORT_DIR = os.environ.get("EXPORT_DIR", "").strip()
+SAFE_SETUP = re.sub(r"[^A-Za-z0-9_-]+", "_", SETUP).strip("_") or "Board"
+
+
+def drives():
+    """Beschreibbare Ziele: EXPORT_DIR (falls gesetzt) + eingesteckte USB-Sticks."""
+    out = []
+    if EXPORT_DIR:
+        try:
+            os.makedirs(EXPORT_DIR, exist_ok=True)
+            out.append({"path": EXPORT_DIR, "name": os.path.basename(EXPORT_DIR.rstrip("/\\")) or EXPORT_DIR})
+        except OSError:
+            pass
+    if sys.platform.startswith("win"):
+        try:
+            import ctypes, string
+            k32 = ctypes.windll.kernel32
+            mask = k32.GetLogicalDrives()
+            for i, letter in enumerate(string.ascii_uppercase):
+                root = f"{letter}:\\"
+                if mask >> i & 1 and k32.GetDriveTypeW(root) == 2 and os.path.isdir(root):   # 2 = Wechseldatenträger
+                    lbl = ctypes.create_unicode_buffer(64)
+                    k32.GetVolumeInformationW(root, lbl, 64, None, None, None, None, 0)
+                    out.append({"path": root, "name": f"{lbl.value or 'USB'} ({letter}:)"})
+        except Exception:
+            pass
+    else:
+        try:
+            user = getpass.getuser()
+        except Exception:
+            user = ""
+        for base in (f"/media/{user}", f"/run/media/{user}", "/media"):
+            if not os.path.isdir(base):
+                continue
+            for n in sorted(os.listdir(base)):
+                p = os.path.join(base, n)
+                if os.path.ismount(p) and os.access(p, os.W_OK) and all(d["path"] != p for d in out):
+                    out.append({"path": p, "name": n})
+    return out
+
+
+def _sids_with_prev(sids):
+    files = set(sids)
+    for sid in sids:
+        files.update((_meta(sid) or {}).get("prev", []))   # ältere Pfeile im selben Bild mitnehmen
+    return sorted(files)
+
+
+def export_sids(everything=False):
+    if everything:
+        return [s for s in sorted(os.listdir(TRAIN_DIR)) if not s.startswith("_") and (_meta(s) or {}).get("status") == "ok"] \
+            if os.path.isdir(TRAIN_DIR) else []
+    return pending()[0]
+
+
+def _write_zip(path, sids):
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_STORED) as z:   # JPGs sind schon komprimiert
+        z.writestr("bnb-export.json", json.dumps({"setup": SETUP, "created": time.strftime("%Y-%m-%d %H:%M:%S"),
+                                                  "throws": len(sids)}, indent=1))
+        for sid in _sids_with_prev(sids):
+            d = os.path.join(TRAIN_DIR, sid)
+            if os.path.isdir(d):
+                for f in sorted(os.listdir(d)):
+                    if not f.endswith(".tmp"):
+                        z.write(os.path.join(d, f), f"{SAFE_SETUP}/{sid}/{f}")
+
+
+def export_name():
+    return f"BnB-Training_{SAFE_SETUP}_{time.strftime('%Y%m%d-%H%M%S')}.zip"
+
+
+def export_zip(everything=False):
+    """Für den Browser-Download: (temp-Pfad, Dateiname, sids) – als erledigt merken erst nach dem Senden."""
+    sids = export_sids(everything)
+    if not sids:
+        raise RuntimeError("Keine fertig markierten Würfe")
+    tmp = tempfile.NamedTemporaryFile(suffix=".zip", delete=False); tmp.close()
+    _write_zip(tmp.name, sids)
+    return tmp.name, export_name(), sids
+
+
+def export_to(dest=None, everything=False):
+    """ZIP direkt auf den USB-Stick (oder EXPORT_DIR) schreiben. Rückgabe {sent, mb, path}."""
+    with _lock:
+        sids = export_sids(everything)
+        if not sids:
+            return {"sent": 0, "mb": 0, "path": None}
+        if not dest:
+            ds = drives()
+            if not ds:
+                raise RuntimeError("Kein USB-Stick gefunden – Stick einstecken oder „Als ZIP herunterladen“ nehmen")
+            dest = ds[0]["path"]
+        path = os.path.join(dest, export_name())
+        n = 2
+        while os.path.exists(path):
+            path = os.path.join(dest, export_name()[:-4] + f"_{n}.zip"); n += 1
+        _write_zip(path + ".part", sids)
+        os.replace(path + ".part", path)
+        if hasattr(os, "sync"):
+            os.sync()   # Stick darf gleich abgezogen werden
+        _mark_sent(sids)
+        return {"sent": len(sids), "mb": round(os.path.getsize(path) / 1e6, 1), "path": path}
+
+
+def find_models():
+    """Modelle auf USB-Stick/EXPORT_DIR: BnB-Modell_*.zip oder tips.onnx (oberste Ebene + ein Unterordner), neueste zuerst."""
+    found = []
+    for d in drives():
+        for root in [d["path"]] + [os.path.join(d["path"], n) for n in _listdir(d["path"]) if os.path.isdir(os.path.join(d["path"], n))]:
+            for n in _listdir(root):
+                if (n.startswith("BnB-Modell") and n.endswith(".zip")) or n == "tips.onnx":
+                    p = os.path.join(root, n)
+                    found.append({"path": p, "name": os.path.relpath(p, d["path"]), "drive": d["name"], "t": os.path.getmtime(p)})
+    return sorted(found, key=lambda x: -x["t"])
+
+
+def _listdir(p):
+    try:
+        return sorted(os.listdir(p))
+    except OSError:
+        return []
+
+
+def _activate(tmp, info):
+    """Geladenes Modell prüfen und aktivieren; altes als tips.prev.onnx behalten."""
+    from . import tipnet
+    try:
+        tipnet.TipNet(tmp)   # lässt sich laden? sonst Fehler, altes bleibt
+    except Exception as e:
+        os.remove(tmp)
+        raise RuntimeError("Datei ist kein gültiges Modell (.onnx aus dem Trainer erwartet)") from e
+    cur, prev = os.path.join(MODEL_DIR, "tips.onnx"), os.path.join(MODEL_DIR, "tips.prev.onnx")
+    if os.path.exists(cur):
+        shutil.copyfile(cur, prev)
+        if os.path.exists(os.path.join(MODEL_DIR, "model.json")):
+            shutil.copyfile(os.path.join(MODEL_DIR, "model.json"), os.path.join(MODEL_DIR, "model.prev.json"))
+    os.replace(tmp, cur)
+    json.dump(info, open(os.path.join(MODEL_DIR, "model.json"), "w"))
+    tipnet.reload()
+    return info
+
+
+def install_model_file(src, name=None):
+    """Modell aus Datei: ZIP aus dem Trainer (tips.onnx + latest.json) oder nackte .onnx."""
+    with _lock:
+        os.makedirs(MODEL_DIR, exist_ok=True)
+        tmp = os.path.join(MODEL_DIR, "tips.new.onnx")
+        info = None
+        if zipfile.is_zipfile(src):
+            with zipfile.ZipFile(src) as z:
+                onnx = [n for n in z.namelist() if n.lower().endswith(".onnx")]
+                if not onnx:
+                    raise RuntimeError("Im ZIP ist kein Modell (.onnx)")
+                with z.open(sorted(onnx, key=lambda n: n.rsplit("/", 1)[-1] != "tips.onnx")[0]) as s, open(tmp, "wb") as d:
+                    shutil.copyfileobj(s, d)
+                js = [n for n in z.namelist() if n.rsplit("/", 1)[-1] in ("latest.json", "model.json")]
+                if js:
+                    try:
+                        info = json.loads(z.read(js[0]))
+                    except Exception:
+                        pass
+        else:
+            shutil.copyfile(src, tmp)
+        if not (info and info.get("version")):
+            info = {"version": f"{name or os.path.basename(src)} · {time.strftime('%Y-%m-%d %H:%M')}"}
+        return _activate(tmp, info)
+
+
 PART_MB = float(os.environ.get("SYNC_PART_MB", 4))   # Pakete klein halten – manche Proxys brechen große Uploads ab
 
 
@@ -292,8 +474,7 @@ def remote_model():
 
 
 def install_model():
-    """Neues Modell laden, prüfen, altes als tips.prev.onnx behalten."""
-    from . import tipnet
+    """Neues Modell aus der Cloud laden, prüfen, altes als tips.prev.onnx behalten."""
     with _lock:
         info = remote_model()
         if not info:
@@ -303,16 +484,7 @@ def install_model():
         r, pre = model_remote()
         if not r.get(pre + "tips.onnx", tmp):
             raise RuntimeError("models/tips.onnx fehlt")
-        tipnet.TipNet(tmp)   # lässt sich laden? sonst Fehler, altes bleibt
-        cur, prev = os.path.join(MODEL_DIR, "tips.onnx"), os.path.join(MODEL_DIR, "tips.prev.onnx")
-        if os.path.exists(cur):
-            shutil.copyfile(cur, prev)
-            if os.path.exists(os.path.join(MODEL_DIR, "model.json")):
-                shutil.copyfile(os.path.join(MODEL_DIR, "model.json"), os.path.join(MODEL_DIR, "model.prev.json"))
-        os.replace(tmp, cur)
-        json.dump(info, open(os.path.join(MODEL_DIR, "model.json"), "w"))
-        tipnet.reload()
-        return info
+        return _activate(tmp, info)
 
 
 def rollback_model():
@@ -333,7 +505,8 @@ def status():
     st = {"configured": configured(), "setup": SETUP, "ready": len(ready), "todo": todo,
           "uploaded": len(_uploaded()), "model": local_model(), "auto": AUTO_MODEL, "auto_upload": AUTO_UPLOAD,
           "mode": "Ablage-Link" if UP_LINK else ("Konto" if URL else None),
-          "can_rollback": os.path.exists(os.path.join(MODEL_DIR, "tips.prev.onnx"))}
+          "can_rollback": os.path.exists(os.path.join(MODEL_DIR, "tips.prev.onnx")),
+          "drives": drives(), "drive_models": find_models()[:3]}
     return st
 
 
